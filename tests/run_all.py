@@ -24,12 +24,14 @@ OFFLINE = [
     ('边界用例', 'test_edge_cases.py'),
     ('界面渲染', 'test_gui_smoke.py'),
     ('界面交互', 'test_interactions.py'),
+    ('封面预览', 'test_preview.py'),
     ('界面布局', 'test_layout.py'),
     ('小屏适配', 'test_small_screen.py'),
 ]
 
 LIVE = [
     ('解码正确性', 'test_decode_correct.py'),
+    ('预览封面', 'test_preview_live.py'),
     ('站内搜索', 'test_search_live.py'),
     ('整本下载', 'smoke_full_album.py'),
     ('界面下载', 'test_gui_download.py'),

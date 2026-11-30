@@ -27,10 +27,12 @@ from tkinter.scrolledtext import ScrolledText
 from typing import Dict, List, Optional, Tuple
 
 from . import __version__
-from .engine import AlbumStub, Cancelled, FolderInfo, JmEngine, friendly_error
+from .engine import (AlbumStub, Cancelled, FolderInfo, JmEngine, PreviewImage,
+                     friendly_error)
 from .ids import looks_like_id, parse_album_ids, try_parse_album_id
 from .naming import author_tagged, build_archive_name, truncate_title
 from .paths import CONFIG_PATH, DEFAULT_OUTPUT, app_dir
+from .preview import PreviewWindow
 from .theme import (AUTHOR, AUTHOR_ID, CHECK_OFF, CHECK_ON, CREDIT, PALETTE,
                     apply_theme, avatar_photo, f as theme_font, font_family,
                     make_header_image)
@@ -156,6 +158,9 @@ class JmApp(tk.Tk):
         self._search_page = 1
         self._search_pages = 1
         self._searching = False       # 一次搜索还在路上时，挡住重复点击
+        self._preview_window = None   # 全局唯一的预览窗（复用，不堆）
+        self._preview_pending = None  # (窗口, album_id)：正在取封面的那一本
+        self._preview_cache: Dict[str, PreviewImage] = {}
 
         self.cfg = self._load_config()
         self._build_vars()
@@ -766,6 +771,7 @@ class JmApp(tk.Tk):
 
         lines = [
             '点最左的爱心列切换勾选',
+            '双击条目预览封面，滚轮放大',
             '搜索翻页会累积，可跨页勾选',
             '车号页支持一次贴一批',
         ]
@@ -882,9 +888,21 @@ class JmApp(tk.Tk):
             tab.tree.selection_set(row)
 
     def _on_tree_double(self, tab: AlbumTab, event) -> None:
+        """双击条目 = 预览封面（v1.3.4 起）。
+
+        以前双击是直接开网页，但「先看它是什么再决定下不下」才是双击列表时
+        真正想干的事。打开网页挪到右键菜单和预览窗底栏，都还在。
+        """
         row = tab.tree.identify_row(event.y)
-        if row:
-            self._open_album_page(self._row_album_id(tab, row))
+        if not row:
+            return
+        # 「选」列双击不弹预览：那一列的处理是勾选，双击等于勾了又取消，
+        # 再弹个窗出来很容易让人以为点错了。
+        if tab.tree.identify_column(event.x) == '#1':
+            return
+        tab.tree.selection_set(row)
+        album_id = self._row_album_id(tab, row)
+        self._open_preview(album_id, tab.title_of(album_id))
 
     def _on_tree_menu(self, tab: AlbumTab, event) -> None:
         row = tab.tree.identify_row(event.y)
@@ -894,6 +912,9 @@ class JmApp(tk.Tk):
         album_id = self._row_album_id(tab, row)
 
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label='预览封面',
+                         command=lambda: self._open_preview(
+                             album_id, tab.title_of(album_id)))
         menu.add_command(label='勾选 / 取消',
                          command=lambda: (tab.checked.__setitem__(
                              album_id, not tab.checked.get(album_id, False)),
@@ -972,6 +993,126 @@ class JmApp(tk.Tk):
                else f'https://18comic.vip/album/{album_id}/')
         webbrowser.open(url)
 
+    # ------------------------------------------------------------------ 预览
+
+    def _open_preview(self, album_id: str, title: str = '') -> None:
+        """双击列表时弹封面预览：先开窗，再后台拉图填进去。
+
+        窗口先出现（标题、状态都会立刻有），网络那几百毫秒里显示「正在获取」，
+        点了没反应是最难受的。
+
+        预览窗**始终只有一个**：已经开着就直接复用、换内容，不堆一串。
+        """
+        aid = str(album_id or '').strip()
+        if not aid:
+            return
+        if not self.engine.logged_in:
+            messagebox.showwarning(APP_TITLE, '请先登录再预览封面')
+            return
+
+        win = self._preview_window
+        alive = False
+        if win is not None:
+            try:
+                alive = bool(win.winfo_exists())
+            except tk.TclError:
+                alive = False
+        if not alive:
+            win = None
+            self._preview_window = None
+
+        if win is not None:
+            win.deiconify()
+            win.lift()
+            if win.current_album == aid:
+                # 同一本再双击：已经显示/正在取就只把窗口提到前面
+                return
+            # 换了一本：清空上一张，接着用这个窗口
+            win.reset(aid, title or f'JM{aid}',
+                      f'本子 ID {aid} · 预览图加载中…')
+            win.set_open_page(lambda: self._open_album_page(aid))
+        else:
+            win = PreviewWindow(
+                self, title=title or f'JM{aid}',
+                subtitle=f'本子 ID {aid} · 预览图加载中…',
+                on_open_page=lambda: self._open_album_page(aid),
+                album_id=aid,
+            )
+            self._preview_window = win
+
+        self._preview_pending = (win, aid)
+        self._start_preview_fetch(win, aid, title)
+
+    def _start_preview_fetch(self, win, aid: str, title: str) -> None:
+        """缓存命中直接填图，否则开线程去取。"""
+        cached = self._preview_cache.get(aid)
+        if cached is not None:
+            win.lbl_sub.configure(
+                text=f'本子 ID {aid} · {self._preview_meta(cached)}')
+            win.set_image(cached.data, cached.suffix)
+            win.set_meta(self._preview_meta(cached))
+            self._preview_pending = None
+            return
+
+        def work():
+            try:
+                image = self.engine.fetch_cover(aid, title)
+            except Exception as exc:
+                image = PreviewImage(album_id=aid, title=title,
+                                     error=friendly_error(exc))
+            self._post('preview', {'window': win, 'image': image})
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _preview_meta(self, image: PreviewImage) -> str:
+        parts = [image.source_label]
+        if image.page_name:
+            parts.append(image.page_name)
+        if image.seconds:
+            parts.append(f'{image.seconds:.1f}s')
+        return ' · '.join(parts)
+
+    def _on_preview(self, payload: dict) -> None:
+        """预览图回来了：填进窗口，顺手清掉「正在取」的标记。"""
+        win = payload.get('window')
+        image = payload['image']
+
+        pending = getattr(self, '_preview_pending', None)
+        if pending is not None and pending[1] == image.album_id:
+            self._preview_pending = None
+
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        # 窗口是复用的：用户在等图期间又双击了别的本子，这张就是过期结果，
+        # 直接丢掉——否则会把 A 的封面画到 B 的标题下面，比转圈更糟。
+        if getattr(win, 'current_album', '') != image.album_id:
+            return
+
+        if not image.ok:
+            win.show_error(image.error or '取不到预览图')
+            win.lbl_sub.configure(text=f'本子 ID {image.album_id} · 获取失败')
+            return
+
+        win.lbl_sub.configure(
+            text=f'本子 ID {image.album_id} · {self._preview_meta(image)}')
+        win.set_image(image.data, image.suffix)
+        win.set_meta(self._preview_meta(image))
+        self._remember_preview(image)
+
+    def _remember_preview(self, image: PreviewImage) -> None:
+        """留最近几张预览图，来回翻列表时不用重复下载。"""
+        cache = self._preview_cache
+        cache[image.album_id] = image
+        while len(cache) > 8:
+            # dict 有序，第一个就是最早的那张
+            cache.pop(next(iter(cache)))
+
     # ------------------------------------------------------------------ 日志/队列
 
     def _log_from_thread(self, text: str) -> None:
@@ -1015,6 +1156,8 @@ class JmApp(tk.Tk):
                     self._on_search_result(payload)
                 elif kind == 'search_idle':
                     self._searching = False
+                elif kind == 'preview':
+                    self._on_preview(payload)
                 elif kind == 'download_done':
                     self._on_download_done(payload)
                 elif kind == 'error':

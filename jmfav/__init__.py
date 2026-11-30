@@ -7,6 +7,7 @@
     naming.py   截断、Windows 非法字符处理、整条路径限长
     codec.py    图片解扰还原与重新编码（纯内存，不落临时文件）
     engine.py   登录、收藏夹、站内搜索、逐本下载并写 zip
+    preview.py  封面预览窗（双击列表时弹出来看一眼）
     gui.py      图形界面（收藏夹 / 搜索 / 车号 三个标签页）
     cli.py      命令行界面
     paths.py    配置与默认目录
@@ -34,7 +35,7 @@ from .naming import (author_tagged, build_archive_name, clean_author,
 from .paths import CONFIG_PATH, DEFAULT_OUTPUT, app_dir
 from .title import clean_title
 
-__version__ = '1.3.2'
+__version__ = '1.3.4'
 
 __all__ = [
     'JmEngine',
@@ -42,6 +43,7 @@ __all__ = [
     'AlbumResult',
     'FolderInfo',
     'SearchResult',
+    'PreviewImage',
     'clean_title',
     'parse_album_id',
     'parse_album_ids',
@@ -60,7 +62,7 @@ __all__ = [
 def __getattr__(name):
     """延迟导入 engine，让 `import jmfav` 不必依赖 jmcomic 已安装。"""
     if name in ('JmEngine', 'AlbumStub', 'AlbumResult', 'FolderInfo',
-                'SearchResult', 'Cancelled'):
+                'SearchResult', 'Cancelled', 'PreviewImage'):
         from . import engine
         return getattr(engine, name)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -78,6 +78,24 @@ class AlbumResult:
     short_title: str = ''       # 实际用于命名的「作品名」
 
 
+@dataclass
+class PreviewImage:
+    """双击列表时预览用的那张图（只下 1 张，几百 KB）。"""
+    album_id: str
+    title: str = ''
+    data: bytes = b''
+    suffix: str = ''
+    source: str = ''            # cover = 封面；page = 第一章第一页（封面取不到时兜底）
+    page_name: str = ''
+    ok: bool = False
+    error: str = ''
+    seconds: float = 0.0
+
+    @property
+    def source_label(self) -> str:
+        return '封面' if self.source == 'cover' else '第一页'
+
+
 class Cancelled(Exception):
     """用户点了取消。"""
 
@@ -717,6 +735,135 @@ class JmEngine:
         return self.download_albums([AlbumStub(str(album_id), str(album_id))],
                                     output_dir, **kwargs)[0]
 
+    # ---------------- 预览 ----------------
+
+    def fetch_cover(self, album_id: str, title: str = '',
+                    fallback_page: bool = True) -> 'PreviewImage':
+        """取一张预览图：先要封面，封面取不到（空响应 / 404）就退到第一章第一页。
+
+        只下载一张图，不做解码以外的加工，也不落盘——给「双击列表看预览」用。
+        第一页是兜底：有些本子的封面文件在 CDN 上已经没了，但正文还在。
+        """
+        aid = str(album_id or '').strip()
+        started = time.time()
+        result = PreviewImage(album_id=aid, title=title or '')
+
+        if not aid:
+            result.error = '没有本子 ID'
+            return result
+
+        client = self._require_client()
+
+        cover_error = ''
+        try:
+            resp = client.get_jm_image(_cover_url(aid))
+            resp.require_success()
+            data = resp.content or b''
+            if _looks_like_image(data):
+                result.data = data
+                result.suffix = _guess_suffix(data)
+                result.source = 'cover'
+                result.ok = True
+                result.seconds = round(time.time() - started, 1)
+                return result
+            cover_error = '封面返回的不是图片'
+        except Exception as exc:
+            cover_error = friendly_error(exc)
+
+        if not fallback_page:
+            result.error = cover_error or '封面下载失败'
+            result.seconds = round(time.time() - started, 1)
+            return result
+
+        try:
+            data, suffix, page_name = self._fetch_first_page(client, aid)
+            result.data = data
+            result.suffix = suffix
+            result.source = 'page'
+            result.page_name = page_name
+            result.ok = True
+        except Exception as exc:
+            hint = friendly_error(exc)
+            result.error = (f'封面失败（{cover_error}），第一页也失败（{hint}）'
+                            if cover_error else hint)
+        result.seconds = round(time.time() - started, 1)
+        return result
+
+    def _fetch_first_page(self, client, album_id: str) -> Tuple[bytes, str, str]:
+        """取第一话的第一张图，还原成正常朝向（和下载时的解扰同一套逻辑）。
+
+        踩过的坑：章节详情接口会偶发返回**空** ``page_arr``（同一个本子过一会儿
+        重试又是 25 张）。而 jmcomic 的 ``check_photo`` 只在 ``page_arr is None``
+        时才去补，空列表不算「缺」，于是重试它没有任何用——必须直接调
+        ``get_photo_detail`` 重新要一次。这里因此绕开 check_photo。
+        """
+        from jmcomic import JmImageTool
+
+        from .codec import decode_scramble, encode_image
+
+        album = client.get_album_detail(str(album_id))
+        photos = list(album)
+        if not photos:
+            raise RuntimeError('这个本子没有章节')
+
+        photo = None
+        for candidate in photos[:3]:
+            filled = self._fill_photo(client, candidate)
+            if filled is not None and len(filled):
+                photo = filled
+                break
+
+        if photo is None:
+            raise RuntimeError('这一本暂时取不到图片（站点暂时返回为空，稍后再试）')
+
+        images = list(photo)
+        if not images:
+            raise RuntimeError('这一本暂时取不到图片（站点暂时返回为空，稍后再试）')
+
+        img = images[0]
+        resp = client.get_jm_image(img.download_url)
+        resp.require_success()
+        raw = resp.content
+        if not raw:
+            raise RuntimeError('图片内容为空')
+
+        if img.is_gif:
+            return raw, '.gif', str(img.img_file_name or '')
+
+        num = JmImageTool.get_num_by_detail(img)
+        pic = decode_scramble(raw, num)
+        data, suffix = encode_image(pic, 'jpeg', quality=88)
+        return data, suffix, str(img.img_file_name or '')
+
+    @staticmethod
+    def _fill_photo(client, photo, attempts: int = 3, pause: float = 0.25):
+        """把章节的 ``page_arr`` 填上，返回填好的 photo；拿不到就返回 None。
+
+        不能靠 ``check_photo``：它见 ``page_arr`` 是空列表就当「已经有了」，
+        而站点偶尔正是回一个空列表。
+        """
+        if photo.from_album is None:
+            try:
+                photo.from_album = client.get_album_detail(photo.album_id)
+            except Exception:
+                pass
+
+        if photo.page_arr:
+            return photo
+
+        for attempt in range(max(1, attempts)):
+            try:
+                fresh = client.get_photo_detail(photo.photo_id, False)
+            except Exception:
+                fresh = None
+            if fresh is not None and fresh.page_arr:
+                fresh.from_album = photo.from_album
+                photo.__dict__.update(fresh.__dict__)
+                return photo
+            if attempt < attempts - 1:
+                time.sleep(pause * (attempt + 1))
+        return None
+
 
 # --------------------------------------------------------------------------- #
 # 工具函数
@@ -856,6 +1003,45 @@ def _natural_key(text: str):
     """自然排序：让「第2话」排在「第10话」前面。"""
     parts = _DIGITS_RE.split(text or '')
     return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
+_COVER_SIZES = ('', '_3x4')
+
+
+def _cover_url(album_id: str) -> str:
+    """封面地址。先要原尺寸，``_3x4`` 是列表页用的竖版裁剪，尺寸更小。"""
+    from jmcomic import JmcomicText
+
+    return JmcomicText.get_album_cover_url(album_id, size=_COVER_SIZES[0])
+
+
+def _looks_like_image(data: bytes) -> bool:
+    """粗判一下拿到的是不是图片（CDN 失效时常返回一小段 HTML/JSON）。"""
+    if not data or len(data) < 64:
+        return False
+    head = data[:16]
+    if head[:4] in (b'\x89PNG', b'GIF8'):
+        return True
+    if head[:3] == b'\xff\xd8\xff':          # JPEG
+        return True
+    if head[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return True
+    if head[:2] == b'BM':
+        return True
+    return False
+
+
+def _guess_suffix(data: bytes) -> str:
+    """按文件头猜后缀（预览窗按后缀决定 Pillow 解码方式）。"""
+    if data[:4] == b'\x89PNG':
+        return '.png'
+    if data[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return '.webp'
+    if data[:4] == b'GIF8':
+        return '.gif'
+    return '.jpg'
 
 
 def _unique_dir_name(used: set, name: str, limit: int = 90) -> str:
